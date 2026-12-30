@@ -299,7 +299,7 @@ fn terminal_guard_restores_before_panic_output() {
 }
 
 #[test]
-fn gh_cli_shell_out_is_only_for_auth_token_fallback() {
+fn gh_cli_shell_out_is_only_for_auth_token_fallback_and_the_hunk_diff() {
     let matches = rust_files(Path::new("src"))
         .into_iter()
         .filter_map(|path| {
@@ -310,7 +310,7 @@ fn gh_cli_shell_out_is_only_for_auth_token_fallback() {
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(matches, ["src/github/auth.rs"]);
+    assert_eq!(matches, ["src/github/auth.rs", "src/runner.rs"]);
 }
 
 #[test]

@@ -85,20 +85,22 @@ pub struct TerminalGuard;
 impl TerminalGuard {
     pub fn enter(mouse_enabled: bool) -> anyhow::Result<(Self, AppTerminal)> {
         install_panic_hook();
-        enable_raw_mode()?;
         let guard = Self;
-        TERMINAL_STATE.set_raw_enabled(true);
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        TERMINAL_STATE.set_alternate_screen(true);
-        if mouse_enabled {
-            execute!(stdout, EnableMouseCapture)?;
-            TERMINAL_STATE.set_mouse_enabled(true);
-        }
-        execute!(stdout, EnableBracketedPaste)?;
-        TERMINAL_STATE.set_bracketed_paste(true);
-        let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        enable_terminal_state(mouse_enabled)?;
+        let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         Ok((guard, terminal))
+    }
+
+    /// Hands the terminal to a full-screen child process until `resume`.
+    pub fn suspend(&self) {
+        restore_terminal_state();
+    }
+
+    pub fn resume(&self, terminal: &mut AppTerminal, mouse_enabled: bool) -> anyhow::Result<()> {
+        enable_terminal_state(mouse_enabled)?;
+        // A new terminal redraws every cell, without the cursor query `clear` waits on.
+        *terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        Ok(())
     }
 }
 
@@ -106,6 +108,21 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal_state();
     }
+}
+
+fn enable_terminal_state(mouse_enabled: bool) -> anyhow::Result<()> {
+    enable_raw_mode()?;
+    TERMINAL_STATE.set_raw_enabled(true);
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    TERMINAL_STATE.set_alternate_screen(true);
+    if mouse_enabled {
+        execute!(stdout, EnableMouseCapture)?;
+        TERMINAL_STATE.set_mouse_enabled(true);
+    }
+    execute!(stdout, EnableBracketedPaste)?;
+    TERMINAL_STATE.set_bracketed_paste(true);
+    Ok(())
 }
 
 fn install_panic_hook() {

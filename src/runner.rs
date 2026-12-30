@@ -18,7 +18,7 @@ use crate::{
     github::{api::GithubApiGateway, load_fixture},
     render::render_app,
     session::{self, RestorePlan, RestoreRequest, SessionHandle, SessionSnapshot},
-    terminal::TerminalGuard,
+    terminal::{AppTerminal, TerminalGuard},
 };
 use anyhow::Context;
 use clap::Parser;
@@ -653,7 +653,7 @@ async fn run_tui(
     initial_fetch: Option<FetchAction>,
     mut session_runtime: Option<SessionRuntime>,
 ) -> anyhow::Result<()> {
-    let (_guard, mut terminal) = TerminalGuard::enter(mouse_enabled)?;
+    let (guard, mut terminal) = TerminalGuard::enter(mouse_enabled)?;
     let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel();
     let (mutation_tx, mut mutation_rx) = mpsc::unbounded_channel();
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
@@ -752,6 +752,19 @@ async fn run_tui(
                 needs_redraw |= should_redraw_after_scrollbar_frame(scrollbar_was_fading, state);
             }
             let intent = apply_event(state, pending_event.event);
+            if let AppIntent::OpenDiff(id) = &intent {
+                state.last_error = None;
+                state.status_message = Some(format!(
+                    "opening the diff of {} in hunk",
+                    id.canonical_name()
+                ));
+                terminal.draw(|frame| render_app(frame, state))?;
+                match open_diff(id, &guard, &mut terminal, mouse_enabled).await {
+                    Ok(()) => state.status_message = None,
+                    Err(error) => state.last_error = Some(format!("{error:#}")),
+                }
+                continue;
+            }
             if handle_intent(
                 state,
                 intent,
@@ -1238,7 +1251,8 @@ async fn handle_intent(
             save_settings(state);
             false
         }
-        AppIntent::None => false,
+        // Handled in `run_tui`, which owns the terminal it hands over.
+        AppIntent::OpenDiff(_) | AppIntent::None => false,
     }
 }
 
@@ -1477,6 +1491,37 @@ fn resource_needs_file_patches(resource: &Resource) -> bool {
 
 fn should_replace_empty_launch_tab(state: &AppState) -> bool {
     state.resource_tabs.len() == 1 && is_empty_launch_resource(&state.resource)
+}
+
+async fn open_diff(
+    id: &ResourceId,
+    guard: &TerminalGuard,
+    terminal: &mut AppTerminal,
+    mouse_enabled: bool,
+) -> anyhow::Result<()> {
+    let output = Command::new("gh")
+        .args(["pr", "diff", &id.number.to_string(), "--repo"])
+        .arg(format!("{}/{}", id.owner, id.repo))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("failed to execute `gh pr diff`")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`gh pr diff` failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let file = std::env::temp_dir().join(format!("{}-{}-{}.diff", id.owner, id.repo, id.number));
+    std::fs::write(&file, &output.stdout).context("failed to save the diff")?;
+
+    guard.suspend();
+    let status = Command::new("hunk").arg("patch").arg(&file).status().await;
+    guard.resume(terminal, mouse_enabled)?;
+    let _ = std::fs::remove_file(&file);
+
+    let status = status.context("failed to execute `hunk`")?;
+    anyhow::ensure!(status.success(), "`hunk` exited with {status}");
+    Ok(())
 }
 
 async fn open_url(state: &mut AppState, url: &str) {

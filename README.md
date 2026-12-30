@@ -121,6 +121,7 @@ Common keys:
 - `r`: refresh
 - `n`: open another PR or issue in a resource tab
 - `o`: open a PR or issue in the current tab
+- `d`: open the PR diff in [hunk](https://github.com/modem-dev/hunk); `q` there comes back (needs `gh` and `hunk`)
 - `x`: close the current resource tab
 - `Ctrl-C` in the open-resource modal: clear input, then close when empty
 - `Left`, `Right`, `h`, `l`: switch Overview, Commits, and other content tabs

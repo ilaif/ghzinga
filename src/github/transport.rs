@@ -56,6 +56,9 @@ fn reqwest_client() -> anyhow::Result<&'static reqwest::Client> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent("ghzinga")
+                // The idle clock stops while a laptop sleeps, so after waking the
+                // pool would hand out dead connections that hang until the timeout.
+                .pool_max_idle_per_host(0)
                 .build()
                 .map_err(|error| error.to_string())
         })
