@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use crate::domain::{
     ActionContext, ActivityEntry, ActivityKind, ChangedFile, CheckRun, CheckStatus, Commit,
     Deployment, EditKind, MergeMethod, MetadataItem, PullRequest, ReactionCounts, Resource,
-    ResourceId, ResourceKind, FILE_PATCH_CONTEXT_UNAVAILABLE_WARNING, FULL_DEPTH_WARNING_HINT,
+    ResourceId, ResourceKind, Reviewer, ReviewerState, FILE_PATCH_CONTEXT_UNAVAILABLE_WARNING,
+    FULL_DEPTH_WARNING_HINT,
 };
 use crate::github::transport::{run_graphql_query, run_rest_get, GITHUB_GRAPHQL_URL};
 use crate::github::{
@@ -1838,6 +1839,10 @@ struct PrView {
     #[serde(default)]
     review_requests: Vec<Value>,
     #[serde(default)]
+    latest_reviews: Vec<LatestReviewDto>,
+    #[serde(default)]
+    latest_opinionated_reviews: Vec<LatestReviewDto>,
+    #[serde(default)]
     closing_issues_references: Vec<RelatedResourceDto>,
     merge_state_status: Option<String>,
     mergeable: Option<String>,
@@ -1888,6 +1893,13 @@ impl PrView {
     fn into_resource(self, requested: &ResourceId) -> Resource {
         let resource_metadata = pr_resource_metadata(&self);
         let pull_request_metadata = pr_metadata(&self);
+        let review_verdicts = review_verdicts(
+            self.author
+                .as_ref()
+                .and_then(|author| author.login.as_deref()),
+            self.latest_opinionated_reviews,
+            self.latest_reviews,
+        );
         let id = ResourceId {
             owner: requested.owner.clone(),
             repo: requested.repo.clone(),
@@ -1923,6 +1935,7 @@ impl PrView {
                 base_ref: self.base_ref_name,
                 head_ref: self.head_ref_name,
                 requested_reviewers: review_request_names(self.review_requests),
+                review_verdicts,
                 review_decision: self.review_decision.filter(|value| !value.is_empty()),
                 merge_state: self.merge_state_status.filter(|value| !value.is_empty()),
                 additions: self.additions,
@@ -2088,6 +2101,8 @@ fn normalize_base_pr_value(pr: &mut Value) {
         "labels",
         "assignees",
         "reviewRequests",
+        "latestReviews",
+        "latestOpinionatedReviews",
         "closingIssuesReferences",
         "projectItems",
         "files",
@@ -2974,6 +2989,53 @@ fn names_from_users(users: Vec<UserDto>) -> Vec<String> {
         .map(|user| user.display_name())
         .filter(|name| name != "unknown")
         .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestReviewDto {
+    state: String,
+    author: Option<LatestReviewAuthorDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestReviewAuthorDto {
+    #[serde(rename = "__typename")]
+    typename: String,
+    login: String,
+}
+
+/// An approval or change request outranks a later comment by the same person.
+/// Bots that only comment, and the PR author's own replies, are not reviewers.
+fn review_verdicts(
+    pr_author: Option<&str>,
+    opinionated: Vec<LatestReviewDto>,
+    latest: Vec<LatestReviewDto>,
+) -> Vec<Reviewer> {
+    let mut reviewers: Vec<Reviewer> = Vec::new();
+    for review in opinionated.into_iter().chain(latest) {
+        let Some(author) = review.author else {
+            continue;
+        };
+        let state = match review.state.as_str() {
+            "APPROVED" => ReviewerState::Approved,
+            "CHANGES_REQUESTED" => ReviewerState::ChangesRequested,
+            "DISMISSED" => ReviewerState::Dismissed,
+            "COMMENTED" => ReviewerState::Commented,
+            _ => continue,
+        };
+        let comment_only_bot = state == ReviewerState::Commented && author.typename == "Bot";
+        if comment_only_bot
+            || Some(author.login.as_str()) == pr_author
+            || reviewers.iter().any(|known| known.name == author.login)
+        {
+            continue;
+        }
+        reviewers.push(Reviewer {
+            name: author.login,
+            state,
+        });
+    }
+    reviewers
 }
 
 fn review_request_names(requests: Vec<Value>) -> Vec<String> {
@@ -6964,6 +7026,7 @@ mod tests {
             base_ref: "main".into(),
             head_ref: "feature".into(),
             requested_reviewers: Vec::new(),
+            review_verdicts: Vec::new(),
             review_decision: None,
             merge_state: None,
             additions: 0,
@@ -7289,6 +7352,40 @@ mod tests {
     }
 
     #[test]
+    fn review_verdicts_keep_one_meaningful_verdict_per_reviewer() {
+        let reviews = |value| serde_json::from_value::<Vec<LatestReviewDto>>(value).unwrap();
+        let review = |state: &str, typename: &str, login: &str| serde_json::json!({"state": state, "author": {"__typename": typename, "login": login}});
+        let verdicts = review_verdicts(
+            Some("author"),
+            reviews(serde_json::json!([
+                review("APPROVED", "User", "approver"),
+                review("CHANGES_REQUESTED", "User", "re-requested"),
+                review("APPROVED", "Bot", "approving-bot"),
+            ])),
+            reviews(serde_json::json!([
+                review("COMMENTED", "User", "approver"),
+                review("COMMENTED", "User", "commenter"),
+                review("COMMENTED", "Bot", "comment-bot"),
+                review("COMMENTED", "User", "author"),
+                {"state": "COMMENTED", "author": null},
+            ])),
+        );
+        let reviewers = verdicts
+            .into_iter()
+            .map(|reviewer| (reviewer.name, reviewer.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reviewers,
+            [
+                ("approver".to_string(), ReviewerState::Approved),
+                ("re-requested".to_string(), ReviewerState::ChangesRequested),
+                ("approving-bot".to_string(), ReviewerState::Approved),
+                ("commenter".to_string(), ReviewerState::Commented),
+            ]
+        );
+    }
+
+    #[test]
     fn maps_people_and_review_requests_to_display_names() {
         assert_eq!(
             names_from_users(vec![UserDto {
@@ -7579,6 +7676,7 @@ diff --git a/docs/two.md b/docs/two.md\n\
                 base_ref: "main".into(),
                 head_ref: "feature".into(),
                 requested_reviewers: vec![],
+                review_verdicts: Vec::new(),
                 review_decision: None,
                 merge_state: None,
                 additions: 1,
@@ -7661,6 +7759,7 @@ diff --git a/docs/two.md b/docs/two.md\n\
                 base_ref: "main".into(),
                 head_ref: "feature".into(),
                 requested_reviewers: vec![],
+                review_verdicts: Vec::new(),
                 review_decision: None,
                 merge_state: None,
                 additions: 1,

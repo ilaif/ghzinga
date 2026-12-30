@@ -1001,6 +1001,7 @@ fn rest_pull_request(
             .map(|user| display_rest_author(Some(user)))
             .filter(|name| name != "unknown")
             .collect(),
+        review_verdicts: Vec::new(),
         review_decision: None,
         merge_state: pull.mergeable.map(|mergeable| {
             if mergeable {

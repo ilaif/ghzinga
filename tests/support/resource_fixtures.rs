@@ -36,6 +36,7 @@ pub(crate) fn pr_resource_with_patch(patch: Option<&str>) -> Resource {
         base_ref: "main".into(),
         head_ref: "feature".into(),
         requested_reviewers: vec![],
+        review_verdicts: Vec::new(),
         review_decision: None,
         merge_state: None,
         additions: 1,

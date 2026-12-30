@@ -38,6 +38,8 @@ query($owner: String!, $name: String!, $number: Int!) {
           }
         }
       }
+      latestReviews(first: 50) { nodes { state author { __typename login } } }
+      latestOpinionatedReviews(first: 50) { nodes { state author { __typename login } } }
       closingIssuesReferences(first: 100) { pageInfo { hasNextPage } nodes { number url } }
       mergeStateStatus
       mergeable

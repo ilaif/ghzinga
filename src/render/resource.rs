@@ -14,7 +14,7 @@ use crate::{
     app::{AppState, BlockId, Tab},
     domain::{
         available_actions, ActionKind, ActivityEntry, CheckRun, CheckStatus, Commit, MetadataItem,
-        Resource, ResourceId,
+        PullRequest, Resource, ResourceId, Reviewer, ReviewerState,
     },
     input::{HitArea, HitTarget},
     render::{
@@ -190,8 +190,7 @@ impl ContentRow {
 }
 
 pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
-    let mut rects = rects_for_spacing(frame.area(), state.spacing);
-    reserve_resource_tab_chrome(&mut rects, state);
+    let mut rects = view_rects(frame.area(), state);
     let palette = state.theme.palette();
     state.hit_areas.clear();
     frame.buffer_mut().set_style(
@@ -1092,6 +1091,15 @@ fn render_resource_link_modal(
     }
 }
 
+fn view_rects(area: Rect, state: &AppState) -> ViewRects {
+    let mut rects = rects_for_spacing(area, state.spacing);
+    reserve_resource_tab_chrome(&mut rects, state);
+    if !resource_reviewers(&state.resource).is_empty() && rects.content.height > 5 {
+        extend_status_chrome(&mut rects, 1);
+    }
+    rects
+}
+
 fn rects_for_spacing(area: Rect, spacing: SpacingMode) -> ViewRects {
     let mut rects = ViewRects::compute(area);
     if let Some(plan) = chrome_spacing_plan(area, spacing, rects) {
@@ -1339,7 +1347,11 @@ fn render_status(
         usize::from(spacing == SpacingMode::Comfortable && area.width >= 48 && area.height >= 4);
     let content_height = (area.height as usize).saturating_sub(top_padding);
     let detail_rows = usize::from(content_height > 1);
-    let summary_rows = content_height.saturating_sub(detail_rows).max(1);
+    let reviewers = reviewer_pieces(resource, &symbols, palette);
+    let reviewer_rows = usize::from(!reviewers.is_empty() && content_height > 3);
+    let summary_rows = content_height
+        .saturating_sub(detail_rows + reviewer_rows)
+        .max(1);
     let mut lines = Vec::new();
     for _ in 0..top_padding {
         lines.push(Line::from(""));
@@ -1350,6 +1362,14 @@ fn render_status(
         area.width as usize,
         palette,
     ));
+    if reviewer_rows > 0 {
+        lines.extend(fit_lines_to_height(
+            wrap_styled_pieces(&reviewers, area.width as usize),
+            reviewer_rows,
+            area.width as usize,
+            palette,
+        ));
+    }
     if content_height > 1 {
         lines.extend(status_detail_lines(
             detail.as_deref(),
@@ -1365,6 +1385,64 @@ fn render_status(
     Paragraph::new(lines)
         .style(Style::default().fg(palette.text).bg(palette.panel_bg))
         .render(area, frame.buffer_mut());
+}
+
+fn resource_reviewers(resource: &Resource) -> Vec<Reviewer> {
+    resource
+        .pull_request
+        .as_ref()
+        .map(PullRequest::reviewers)
+        .unwrap_or_default()
+}
+
+fn reviewer_pieces(resource: &Resource, symbols: &Symbols, palette: &Palette) -> Vec<StyledPiece> {
+    let reviewers = resource_reviewers(resource);
+    let mut pieces = Vec::new();
+    if !reviewers.is_empty() {
+        push_status_piece(
+            &mut pieces,
+            "Reviewers:".into(),
+            Style::default().fg(palette.subtext0),
+        );
+    }
+    for reviewer in &reviewers {
+        let color = match reviewer.state {
+            ReviewerState::Pending => palette.yellow,
+            ReviewerState::Approved => palette.green,
+            ReviewerState::ChangesRequested => palette.red,
+            ReviewerState::Commented | ReviewerState::Dismissed => palette.subtext0,
+        };
+        push_status_piece(
+            &mut pieces,
+            reviewer_label(reviewer, symbols),
+            Style::default().fg(color),
+        );
+    }
+    pieces
+}
+
+fn reviewer_label(reviewer: &Reviewer, symbols: &Symbols) -> String {
+    let symbol = match reviewer.state {
+        ReviewerState::Pending => symbols.check_pending,
+        ReviewerState::Approved => symbols.check_success,
+        ReviewerState::ChangesRequested => symbols.check_failure,
+        ReviewerState::Commented => symbols.comments,
+        ReviewerState::Dismissed => symbols.check_neutral,
+    };
+    format!("{symbol} @{}", reviewer.name)
+}
+
+fn reviewers_summary(pr: &PullRequest, symbols: &Symbols) -> String {
+    let labels = pr
+        .reviewers()
+        .iter()
+        .map(|reviewer| reviewer_label(reviewer, symbols))
+        .collect::<Vec<_>>();
+    if labels.is_empty() {
+        "none".into()
+    } else {
+        labels.join(", ")
+    }
 }
 
 fn push_status_piece(pieces: &mut Vec<StyledPiece>, text: String, style: Style) {
@@ -2476,7 +2554,7 @@ fn overview_rows(state: &mut AppState, width: usize, palette: &Palette) -> Vec<C
         }
         rows.push(ContentRow::plain(format!(
             "Reviewers: {}",
-            people_summary(&pr.requested_reviewers)
+            reviewers_summary(pr, &state.symbols.symbols())
         )));
         rows.push(ContentRow::plain(format!("Merge: {}", merge_summary(pr))));
         rows.push(ContentRow::plain(format!(
@@ -4032,6 +4110,7 @@ mod tests {
                 base_ref: "main".into(),
                 head_ref: "feat/senseaudio-tts".into(),
                 requested_reviewers: vec!["maintainer".into()],
+                review_verdicts: Vec::new(),
                 review_decision: None,
                 merge_state: Some("CLEAN".into()),
                 additions: 1100,
@@ -4376,6 +4455,36 @@ mod tests {
 
         assert!(content.contains("Review: Review Required"));
         assert!(content.contains("Merge: Blocked"));
+    }
+
+    #[test]
+    fn status_band_shows_each_reviewer_with_a_status_icon_on_every_tab() {
+        let mut resource = pr_resource();
+        resource.pull_request.as_mut().unwrap().review_verdicts = vec![
+            Reviewer {
+                name: "approver".into(),
+                state: ReviewerState::Approved,
+            },
+            Reviewer {
+                name: "blocker".into(),
+                state: ReviewerState::ChangesRequested,
+            },
+        ];
+        let mut state = AppState::new(resource);
+        state.active_tab = Tab::Files;
+        for width in [120, 60] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 36)).unwrap();
+            terminal
+                .draw(|frame| render_app(frame, &mut state))
+                .unwrap();
+            let content = format!("{:?}", terminal.backend().buffer());
+
+            assert!(
+                content.contains("Reviewers:  .. @maintainer  OK @approver  !! @blocker"),
+                "width {width}: {content}"
+            );
+            assert!(content.contains("OK checks PASS"));
+        }
     }
 
     #[test]
@@ -5661,11 +5770,18 @@ mod tests {
 
     #[test]
     fn comfortable_spacing_reserves_nav_padding_and_separator() {
-        let mut state = AppState::new(pr_resource());
+        let mut resource = pr_resource();
+        resource
+            .pull_request
+            .as_mut()
+            .unwrap()
+            .requested_reviewers
+            .clear();
+        let mut state = AppState::new(resource);
         let area = Rect::new(0, 0, 120, 36);
         let base = ViewRects::compute(Rect::new(0, 0, 120, 36));
         let plan = chrome_spacing_plan(area, state.spacing, base).expect("comfortable plan");
-        let rects = rects_for_spacing(area, state.spacing);
+        let rects = view_rects(area, &state);
         let tabs = chrome_area_for_spacing(rects.tabs, state.spacing);
 
         assert_eq!(plan.header_top_padding_rows, 1);

@@ -323,6 +323,7 @@ impl Resource {
 
     pub fn fingerprint(&self) -> String {
         let pr_fingerprint = self.pull_request.as_ref().map_or_else(String::new, |pr| {
+            let reviewers = format!("{:?}", pr.reviewers());
             format!(
                 "{}:{}:{}:{}:{}:{}:{}",
                 pr.additions,
@@ -377,7 +378,7 @@ impl Resource {
                     .collect::<Vec<_>>()
                     .join("|"),
                 pr.files.len(),
-                pr.requested_reviewers.join("|"),
+                reviewers,
                 metadata_fingerprint(&pr.metadata)
             )
         });
@@ -424,6 +425,7 @@ impl Resource {
                     &mut sections,
                     "review",
                     left.requested_reviewers != right.requested_reviewers
+                        || left.review_verdicts != right.review_verdicts
                         || left.review_decision != right.review_decision,
                 );
                 push_changed(
@@ -529,6 +531,8 @@ pub struct PullRequest {
     pub head_ref: String,
     #[serde(default)]
     pub requested_reviewers: Vec<String>,
+    #[serde(default)]
+    pub review_verdicts: Vec<Reviewer>,
     pub review_decision: Option<String>,
     pub merge_state: Option<String>,
     pub additions: u64,
@@ -540,6 +544,39 @@ pub struct PullRequest {
     pub metadata: Vec<MetadataItem>,
     #[serde(default)]
     pub allowed_merge_methods: Vec<crate::domain::action::MergeMethod>,
+}
+
+impl PullRequest {
+    /// Everyone asked to review or who has reviewed. An open request outranks an
+    /// earlier verdict: GitHub is waiting for that person again.
+    pub fn reviewers(&self) -> Vec<Reviewer> {
+        let pending = self.requested_reviewers.iter().map(|name| Reviewer {
+            name: name.clone(),
+            state: ReviewerState::Pending,
+        });
+        let reviewed = self
+            .review_verdicts
+            .iter()
+            .filter(|reviewer| !self.requested_reviewers.contains(&reviewer.name))
+            .cloned();
+        pending.chain(reviewed).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reviewer {
+    pub name: String,
+    pub state: ReviewerState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerState {
+    Pending,
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +779,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_open_review_request_outranks_the_same_persons_earlier_verdict() {
+        let reviewer = |name: &str, state| Reviewer {
+            name: name.into(),
+            state,
+        };
+        let pr = PullRequest {
+            base_ref: "main".into(),
+            head_ref: "topic".into(),
+            requested_reviewers: vec!["again".into()],
+            review_verdicts: vec![
+                reviewer("again", ReviewerState::ChangesRequested),
+                reviewer("done", ReviewerState::Approved),
+            ],
+            review_decision: None,
+            merge_state: None,
+            additions: 0,
+            deletions: 0,
+            commits: Vec::new(),
+            checks: Vec::new(),
+            files: Vec::new(),
+            metadata: Vec::new(),
+            allowed_merge_methods: Vec::new(),
+        };
+
+        assert_eq!(
+            pr.reviewers(),
+            [
+                reviewer("again", ReviewerState::Pending),
+                reviewer("done", ReviewerState::Approved),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_pull_request_url() {
         let id = ResourceId::parse("https://github.com/openclaw/openclaw/pull/81834").unwrap();
 
@@ -876,6 +947,7 @@ mod tests {
                 base_ref: "main".into(),
                 head_ref: "topic".into(),
                 requested_reviewers: Vec::new(),
+                review_verdicts: Vec::new(),
                 review_decision: None,
                 merge_state: None,
                 additions: 0,

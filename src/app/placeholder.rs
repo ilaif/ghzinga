@@ -12,6 +12,7 @@ pub(crate) fn loading_resource_placeholder(id: ResourceId) -> Resource {
             base_ref: "base".into(),
             head_ref: "head".into(),
             requested_reviewers: vec![],
+            review_verdicts: Vec::new(),
             review_decision: None,
             merge_state: None,
             additions: 0,

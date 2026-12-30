@@ -1665,6 +1665,7 @@ mod tests {
             base_ref: "main".into(),
             head_ref: "topic".into(),
             requested_reviewers: vec![],
+            review_verdicts: Vec::new(),
             review_decision: None,
             merge_state: None,
             additions: 3,
