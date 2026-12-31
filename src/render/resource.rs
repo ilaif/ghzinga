@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::Rect,
+    layout::{Constraint, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -248,7 +248,9 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
         &palette,
         content_area.width as usize,
     );
-    if state.quit_confirmation {
+    if let Some(tick) = state.diff_loading {
+        render_diff_loading(frame, rects.area, state, tick, &palette);
+    } else if state.quit_confirmation {
         render_quit_confirmation_modal(frame, rects.area, state, &palette);
     } else if state.add_resource_prompt.is_some() {
         render_add_resource_modal(frame, rects.area, state, &palette);
@@ -885,6 +887,58 @@ fn render_add_resource_modal(
             HitTarget::CancelResourcePrompt,
         ));
     }
+}
+
+fn render_diff_loading(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    tick: usize,
+    palette: &Palette,
+) {
+    let modal = area.centered(Constraint::Length(44), Constraint::Length(7));
+    let base = Style::default().fg(palette.text).bg(palette.surface0);
+    let mut animation = Vec::new();
+    for symbol in diff_animation(tick).chars() {
+        let color = match symbol {
+            '+' => palette.green,
+            '-' => palette.red,
+            _ => palette.overlay1,
+        };
+        animation.push(Span::styled(symbol.to_string(), base.fg(color)));
+    }
+    let id = &state.resource.id;
+    let rows = vec![
+        Line::styled(
+            format!("Loading the diff of {}#{}", id.repo, id.number),
+            base.add_modifier(Modifier::BOLD),
+        ),
+        Line::from(""),
+        Line::from(animation),
+        Line::from(""),
+        Line::styled("Esc cancels", dim_style(palette).bg(palette.surface0)),
+    ];
+    frame.render_widget(Clear, modal);
+    frame.render_widget(
+        Paragraph::new(rows).centered().style(base).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(base.fg(palette.accent)),
+        ),
+        modal,
+    );
+    state
+        .hit_areas
+        .push(HitArea::new(area, HitTarget::ModalOverlay));
+}
+
+/// A block of added and removed lines sliding back and forth along a track.
+fn diff_animation(tick: usize) -> String {
+    const BLOCK: &str = "+++++-----";
+    const TRAVEL: usize = 24;
+    let step = tick % (TRAVEL * 2);
+    let left = step.min(TRAVEL * 2 - step);
+    format!("{}{BLOCK}{}", ".".repeat(left), ".".repeat(TRAVEL - left))
 }
 
 fn render_quit_confirmation_modal(
@@ -2295,7 +2349,7 @@ fn help_rows(width: usize, palette: &Palette, symbols: &Symbols) -> Vec<ContentR
             "- A: open the actions menu (comment, merge, close, reopen)",
             "- n: open another PR or issue in a resource tab",
             "- o: open a PR or issue in the current tab",
-            "- d: open the PR diff in hunk; q there comes back",
+            "- d: open the PR diff in hunk; q there comes back, a new PR link switches it",
             "- x: close the current resource tab",
             "- f: load full GitHub pages when a partial-depth warning is shown",
             "- y: copy first visible URL, or current resource URL",
@@ -4484,6 +4538,24 @@ mod tests {
                 "width {width}: {content}"
             );
             assert!(content.contains("OK checks PASS"));
+        }
+    }
+
+    #[test]
+    fn diff_loading_shows_a_moving_animation_over_any_size_of_pane() {
+        assert_eq!(diff_animation(0), "+++++-----........................");
+        assert_eq!(diff_animation(24), "........................+++++-----");
+        assert_eq!(diff_animation(47), diff_animation(1));
+
+        let mut state = AppState::new(pr_resource());
+        state.diff_loading = Some(2);
+        for (width, height) in [(120, 36), (30, 5)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| render_app(frame, &mut state))
+                .unwrap();
+            let content = format!("{:?}", terminal.backend().buffer());
+            assert!(content.contains("Loading the diff of"), "{content}");
         }
     }
 

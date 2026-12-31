@@ -278,6 +278,8 @@ pub struct AppState {
     pub last_error: Option<String>,
     pub status_message: Option<String>,
     pub loading: Option<LoadingState>,
+    /// Animation frame while the active PR's diff is on its way to hunk.
+    pub diff_loading: Option<usize>,
     pub show_help: bool,
     pub show_settings: bool,
     pub quit_confirmation: bool,
@@ -329,6 +331,7 @@ impl AppState {
             last_error: None,
             status_message: None,
             loading: None,
+            diff_loading: None,
             show_help: false,
             show_settings: false,
             quit_confirmation: false,
@@ -1182,6 +1185,9 @@ impl AppState {
     pub fn advance_loading_frame(&mut self) {
         if let Some(loading) = &mut self.loading {
             loading.frame = loading.frame.wrapping_add(1);
+        }
+        if let Some(frame) = &mut self.diff_loading {
+            *frame = frame.wrapping_add(1);
         }
     }
 

@@ -15,7 +15,6 @@ pub enum AppIntent {
     Navigate(crate::domain::ResourceId),
     OpenUrl(String),
     CopyUrl(String),
-    OpenDiff(crate::domain::ResourceId),
     SubmitAction(ResourceAction),
     Back,
     SaveSettings,
@@ -82,6 +81,10 @@ fn apply_key(state: &mut AppState, key: KeyEvent) -> AppIntent {
         return apply_action_menu_key(state, key);
     }
     match key.code {
+        KeyCode::Esc | KeyCode::Char('q') if state.diff_loading.is_some() => {
+            state.diff_loading = None;
+            AppIntent::None
+        }
         KeyCode::Char('q') if is_plain_shortcut(key) => {
             if close_active_overlay(state) {
                 AppIntent::None
@@ -145,7 +148,8 @@ fn apply_key(state: &mut AppState, key: KeyEvent) -> AppIntent {
                 && state.resource.is_pull_request()
                 && is_plain_shortcut(key) =>
         {
-            AppIntent::OpenDiff(state.resource.id.clone())
+            state.diff_loading = Some(0);
+            AppIntent::None
         }
         KeyCode::Char('x')
             if !state.show_help && !state.show_settings && is_plain_shortcut(key) =>
@@ -2486,24 +2490,32 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_d_opens_the_diff_of_a_pull_request_only() {
-        let press_d = |state: &mut AppState| {
+    fn keyboard_d_loads_the_diff_of_a_pull_request_until_escape() {
+        let press = |state: &mut AppState, code| {
             apply_event(
                 state,
-                AppEvent::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty())),
+                AppEvent::Key(KeyEvent::new(code, KeyModifiers::empty())),
             )
         };
         let mut state = AppState::new(pr_resource());
         let pull_request = state.resource.pull_request.take();
-        assert!(pull_request.is_some());
-        assert_eq!(press_d(&mut state), AppIntent::None);
+        press(&mut state, KeyCode::Char('d'));
+        assert_eq!(state.diff_loading, None);
 
         state.resource.pull_request = pull_request;
-        let id = state.resource.id.clone();
-        assert_eq!(press_d(&mut state), AppIntent::OpenDiff(id));
+        press(&mut state, KeyCode::Char('d'));
+        assert_eq!(state.diff_loading, Some(0));
+
+        for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
+            state.diff_loading = Some(3);
+            press(&mut state, cancel);
+            assert_eq!(state.diff_loading, None);
+            assert!(!state.quit_confirmation);
+        }
 
         state.show_help = true;
-        assert_eq!(press_d(&mut state), AppIntent::None);
+        press(&mut state, KeyCode::Char('d'));
+        assert_eq!(state.diff_loading, None);
     }
 
     #[test]

@@ -26,8 +26,10 @@ use crossterm::event::{self, Event};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const DIFF_ANIMATION_FRAME: Duration = Duration::from_millis(60);
 const MAX_PENDING_EVENTS_PER_FRAME: usize = 64;
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 
@@ -673,6 +675,7 @@ async fn run_tui(
             last_refresh = Instant::now();
         }
     }
+    let mut diff_fetch: Option<(String, JoinHandle<anyhow::Result<Vec<u8>>>)> = None;
     let mut needs_redraw = true;
     loop {
         let mut state_changed = false;
@@ -708,6 +711,20 @@ async fn run_tui(
             &mut session_runtime,
             &mut last_refresh,
         );
+        if state.diff_loading.is_some() && state.resource.is_pull_request() {
+            let name = state.resource.id.canonical_name();
+            if diff_fetch.as_ref().map(|(name, _)| name) != Some(&name) {
+                let task = tokio::spawn(fetch_diff(state.resource.id.clone()));
+                if let Some((_, superseded)) = diff_fetch.replace((name, task)) {
+                    superseded.abort();
+                }
+            }
+        } else {
+            state_changed |= state.diff_loading.take().is_some();
+            if let Some((_, cancelled)) = diff_fetch.take() {
+                cancelled.abort();
+            }
+        }
         if should_advance_loading_frame(state) {
             state.advance_loading_frame();
             state_changed = true;
@@ -726,6 +743,41 @@ async fn run_tui(
             }
             return Ok(());
         }
+        if let Some((_, task)) = diff_fetch.take_if(|(_, task)| task.is_finished()) {
+            state.diff_loading = None;
+            needs_redraw = true;
+            let id = state.resource.id.clone();
+            let shown = match task.await? {
+                Ok(diff) => {
+                    run_hunk(
+                        &id,
+                        &diff,
+                        &guard,
+                        &mut terminal,
+                        mouse_enabled,
+                        &mut control_rx,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match shown {
+                Ok(Some(request)) => {
+                    handle_control_request(
+                        state,
+                        request,
+                        fetch_source.clone(),
+                        &fetch_tx,
+                        &mut session_runtime,
+                        &mut last_refresh,
+                    );
+                    state.diff_loading = Some(0);
+                }
+                Ok(None) => {}
+                Err(error) => state.last_error = Some(format!("{error:#}")),
+            }
+            continue;
+        }
         needs_redraw |= maybe_refresh_loading_active_resource(
             state,
             fetch_source.clone(),
@@ -741,7 +793,12 @@ async fn run_tui(
             fetch_source.clone(),
             &fetch_tx,
         );
-        let app_events = read_pending_app_events()?;
+        let poll_timeout = if state.diff_loading.is_some() {
+            DIFF_ANIMATION_FRAME
+        } else {
+            EVENT_POLL_TIMEOUT
+        };
+        let app_events = read_pending_app_events(poll_timeout)?;
         if !app_events.events.is_empty() {
             needs_redraw = true;
         }
@@ -752,19 +809,6 @@ async fn run_tui(
                 needs_redraw |= should_redraw_after_scrollbar_frame(scrollbar_was_fading, state);
             }
             let intent = apply_event(state, pending_event.event);
-            if let AppIntent::OpenDiff(id) = &intent {
-                state.last_error = None;
-                state.status_message = Some(format!(
-                    "opening the diff of {} in hunk",
-                    id.canonical_name()
-                ));
-                terminal.draw(|frame| render_app(frame, state))?;
-                match open_diff(id, &guard, &mut terminal, mouse_enabled).await {
-                    Ok(()) => state.status_message = None,
-                    Err(error) => state.last_error = Some(format!("{error:#}")),
-                }
-                continue;
-            }
             if handle_intent(
                 state,
                 intent,
@@ -803,7 +847,10 @@ async fn run_tui(
 }
 
 fn should_advance_loading_frame(state: &AppState) -> bool {
-    if state.loading_message().is_some() || state.file_patch_loading_message().is_some() {
+    if state.diff_loading.is_some()
+        || state.loading_message().is_some()
+        || state.file_patch_loading_message().is_some()
+    {
         return true;
     }
     if is_animating_loading_resource(&state.resource, state.last_error.as_deref()) {
@@ -841,24 +888,42 @@ fn handle_pending_control_requests(
 ) -> bool {
     let mut handled = false;
     while let Ok(request) = control_rx.try_recv() {
-        let reply = handle_control_command(
+        handle_control_request(
             state,
-            request.command,
+            request,
             fetch_source.clone(),
             fetch_tx,
-            session_runtime.as_ref(),
+            session_runtime,
             last_refresh,
         );
-        let changed = reply.ok;
-        let _ = request.reply.send(reply);
-        if changed {
-            if let Some(runtime) = session_runtime {
-                persist_session_now(state, runtime);
-            }
-        }
         handled = true;
     }
     handled
+}
+
+fn handle_control_request(
+    state: &mut AppState,
+    request: RuntimeRequest,
+    fetch_source: FetchSource,
+    fetch_tx: &UnboundedSender<FetchOutcome>,
+    session_runtime: &mut Option<SessionRuntime>,
+    last_refresh: &mut Instant,
+) {
+    let reply = handle_control_command(
+        state,
+        request.command,
+        fetch_source,
+        fetch_tx,
+        session_runtime.as_ref(),
+        last_refresh,
+    );
+    let changed = reply.ok;
+    let _ = request.reply.send(reply);
+    if changed {
+        if let Some(runtime) = session_runtime {
+            persist_session_now(state, runtime);
+        }
+    }
 }
 
 fn handle_control_command(
@@ -1092,8 +1157,8 @@ struct PendingAppEvent {
     requires_pre_event_redraw: bool,
 }
 
-fn read_pending_app_events() -> anyhow::Result<PendingAppEvents> {
-    if !event::poll(EVENT_POLL_TIMEOUT)? {
+fn read_pending_app_events(timeout: Duration) -> anyhow::Result<PendingAppEvents> {
+    if !event::poll(timeout)? {
         return Ok(PendingAppEvents { events: Vec::new() });
     }
 
@@ -1251,8 +1316,7 @@ async fn handle_intent(
             save_settings(state);
             false
         }
-        // Handled in `run_tui`, which owns the terminal it hands over.
-        AppIntent::OpenDiff(_) | AppIntent::None => false,
+        AppIntent::None => false,
     }
 }
 
@@ -1493,16 +1557,12 @@ fn should_replace_empty_launch_tab(state: &AppState) -> bool {
     state.resource_tabs.len() == 1 && is_empty_launch_resource(&state.resource)
 }
 
-async fn open_diff(
-    id: &ResourceId,
-    guard: &TerminalGuard,
-    terminal: &mut AppTerminal,
-    mouse_enabled: bool,
-) -> anyhow::Result<()> {
+async fn fetch_diff(id: ResourceId) -> anyhow::Result<Vec<u8>> {
     let output = Command::new("gh")
         .args(["pr", "diff", &id.number.to_string(), "--repo"])
         .arg(format!("{}/{}", id.owner, id.repo))
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .context("failed to execute `gh pr diff`")?;
@@ -1511,17 +1571,53 @@ async fn open_diff(
         "`gh pr diff` failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(output.stdout)
+}
+
+/// Shows the diff in hunk until the user quits it, or until another process asks
+/// this session for something: hunk then closes and the request is returned.
+async fn run_hunk(
+    id: &ResourceId,
+    diff: &[u8],
+    guard: &TerminalGuard,
+    terminal: &mut AppTerminal,
+    mouse_enabled: bool,
+    control_rx: &mut UnboundedReceiver<RuntimeRequest>,
+) -> anyhow::Result<Option<RuntimeRequest>> {
     let file = std::env::temp_dir().join(format!("{}-{}-{}.diff", id.owner, id.repo, id.number));
-    std::fs::write(&file, &output.stdout).context("failed to save the diff")?;
+    std::fs::write(&file, diff).context("failed to save the diff")?;
 
     guard.suspend();
-    let status = Command::new("hunk").arg("patch").arg(&file).status().await;
+    let outcome = hunk_until_quit_or_request(&file, control_rx).await;
     guard.resume(terminal, mouse_enabled)?;
     let _ = std::fs::remove_file(&file);
+    outcome
+}
 
-    let status = status.context("failed to execute `hunk`")?;
-    anyhow::ensure!(status.success(), "`hunk` exited with {status}");
-    Ok(())
+async fn hunk_until_quit_or_request(
+    file: &std::path::Path,
+    control_rx: &mut UnboundedReceiver<RuntimeRequest>,
+) -> anyhow::Result<Option<RuntimeRequest>> {
+    let mut hunk = Command::new("hunk")
+        .arg("patch")
+        .arg(file)
+        .spawn()
+        .context("failed to execute `hunk`")?;
+    tokio::select! {
+        status = hunk.wait() => {
+            let status = status?;
+            anyhow::ensure!(status.success(), "`hunk` exited with {status}");
+            Ok(None)
+        }
+        Some(request) = control_rx.recv() => {
+            // SIGTERM, not `Child::kill`: hunk restores the terminal before it exits.
+            if let Some(pid) = hunk.id() {
+                Command::new("kill").arg(pid.to_string()).status().await?;
+            }
+            hunk.wait().await?;
+            Ok(Some(request))
+        }
+    }
 }
 
 async fn open_url(state: &mut AppState, url: &str) {
